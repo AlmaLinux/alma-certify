@@ -5,6 +5,9 @@ decoded object rather than an int, and AlmaLinux 9.6 and 10.0 ship 2.11. A
 healthy drive reported {"value": 0, "available_spare": 0, ...} and the check
 failed it because the object was not literally 0. Other 2.x releases print the
 object only under -H or -v.
+
+Also: a controller whose log could not be read was skipped silently, so a run
+where no controller answered passed having checked nothing. That is now an error.
 """
 
 import json
@@ -66,6 +69,8 @@ def run_with(ctx, logs):
         ctrl = argv[2].rsplit("/", 1)[-1]
         seen.append(ctrl)
         out = logs[ctrl]
+        if isinstance(out, procutil.CmdResult):
+            return out
         return procutil.CmdResult(argv=list(argv), returncode=0, stderr="",
                                   stdout=out if isinstance(out, str) else json.dumps(out))
 
@@ -145,3 +150,65 @@ def test_a_real_failure_outranks_an_unreadable_log(ctx):
     assert result.status == Status.FAIL
     assert "read_only" in result.reason
 
+
+# --- a controller that never answered is not a checked controller ------------
+
+def failed(stdout="", stderr="", returncode=1, timed_out=False):
+    return procutil.CmdResult(argv=["nvme", "smart-log"], returncode=returncode,
+                              stdout=stdout, stderr=stderr, timed_out=timed_out)
+
+
+def denied(ctrl):
+    """nvme-cli 2.x with -o json, run without root: exit 1, the error as JSON."""
+    return failed(stdout='{\n  "error":"/dev/%s: Permission denied"\n}\n' % ctrl)
+
+
+def test_no_controller_answering_is_an_error_not_a_pass(ctx):
+    result = run_with(ctx, {"nvme0": denied("nvme0"), "nvme1": denied("nvme1")})
+    assert result.status == Status.ERROR
+    assert result.reason.startswith("NVMe health not checked:")
+    assert "nvme0: nvme smart-log failed: /dev/nvme0: Permission denied" in result.reason
+    assert "nvme1: nvme smart-log failed: /dev/nvme1: Permission denied" in result.reason
+
+
+def test_one_unanswered_controller_keeps_the_others_pass_from_counting(ctx):
+    result = run_with(ctx, {"nvme0": smart_log(decoded(0)), "nvme1": denied("nvme1")})
+    assert result.status == Status.ERROR
+    assert "nvme1" in result.reason and "nvme0" not in result.reason
+
+
+@pytest.mark.parametrize("res, said", [
+    (failed(stderr="smart-log: Inappropriate ioctl for device\n"),
+     "nvme smart-log failed: smart-log: Inappropriate ioctl for device"),
+    (failed(returncode=2), "nvme smart-log failed: exit status 2"),
+    (failed(returncode=0, stdout='{"error":"nvme0: Resource temporarily unavailable"}'),
+     "nvme smart-log failed: nvme0: Resource temporarily unavailable"),
+    (failed(returncode=0, timed_out=True), "nvme smart-log timed out"),
+    (failed(returncode=0, stdout="Smart Log for NVME device:nvme0\n"),
+     "nvme smart-log printed no JSON log"),
+    (failed(returncode=0, stdout="[]"), "nvme smart-log printed no JSON log"),
+    (failed(returncode=0, stdout=json.dumps({"temperature": 310, "media_errors": 0})),
+     "no critical_warning in the log"),
+    (failed(returncode=0, stdout=json.dumps({"critical_warning": 0})),
+     "no media_errors in the log"),
+], ids=["stderr", "bare-exit", "error-json-exit-0", "timeout", "text-not-json", "not-an-object",
+        "no-critical-warning", "no-media-errors"])
+def test_each_way_of_not_answering_is_an_error_that_says_why(ctx, res, said):
+    result = run_with(ctx, {"nvme0": res, "nvme1": smart_log(0)})
+    assert result.status == Status.ERROR
+    assert "nvme0: " + said in result.reason
+
+
+def test_a_real_failure_outranks_an_unanswered_controller(ctx):
+    result = run_with(ctx, {"nvme0": denied("nvme0"),
+                            "nvme1": smart_log(0, media_errors=5)})
+    assert result.status == Status.FAIL
+    assert "nvme1: media_errors=5" in result.reason
+
+
+def test_a_controller_is_read_once_however_many_namespaces_it_has(ctx):
+    ctx.inventory["summary"]["disks"].insert(
+        1, {"name": "nvme0n2", "transport": "nvme"})
+    result = run_with(ctx, {"nvme0": denied("nvme0"), "nvme1": smart_log(0)})
+    assert result.status == Status.ERROR
+    assert result.reason.count("nvme0: nvme smart-log") == 1
