@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import tempfile
-from typing import List, Optional
+from typing import List
 
 from .. import hwquery
 from ..registry import REGISTRY, RunContext, Test
@@ -316,16 +316,35 @@ class _Unreadable(ValueError):
     """No usable smart-log for a controller; the message says why."""
 
 
-def _nvme_int(data: dict, key: str) -> Optional[int]:
-    """A smart-log field as an int, or None when nvme-cli did not print it.
+def _smart_log(res) -> dict:
+    """The parsed log, or _Unreadable: an unread controller is not a checked one."""
+    if res.timed_out:
+        raise _Unreadable("nvme smart-log timed out")
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        data = None
+    # nvme-cli 2.x prints its own failures as {"error": "..."} on stdout.
+    error = data.get("error") if isinstance(data, dict) else None
+    if error or not res.ok:
+        stderr = res.stderr.strip().splitlines()
+        detail = error or (stderr[-1] if stderr else "exit status %d" % res.returncode)
+        raise _Unreadable("nvme smart-log failed: %s" % str(detail)[:200])
+    if not isinstance(data, dict):
+        raise _Unreadable("nvme smart-log printed no JSON log")
+    return data
+
+
+def _nvme_int(data: dict, key: str) -> int:
+    """A smart-log field as an int, whatever shape this nvme-cli printed.
 
     nvme-cli 2.11 and 2.12 (AlmaLinux 9.6 and 10.0) print critical_warning
-    as an object, {"value": 0, "available_spare": 0, ...}, not an int. A
-    value we cannot read raises: format drift should be a test error, not a
-    disk failure or a silent pass.
+    as an object, {"value": 0, "available_spare": 0, ...}, not an int. Both
+    fields are mandatory, so a missing or unreadable one raises: format drift
+    should be a test error, not a disk failure or a silent pass.
     """
     if key not in data:
-        return None
+        raise _Unreadable("no %s in the log" % key)
     raw = value = data[key]
     if isinstance(value, dict) and "value" in value:
         value = value["value"]
@@ -366,18 +385,20 @@ class NvmeErrorLog(Test):
     def run(self, ctx: RunContext):
         problems = []
         unreadable = []
+        # The log is per controller; disks are per namespace.
+        controllers = []
         for disk in hwquery.nvme_devices(ctx.summary):
             ctrl = disk["name"].rstrip("0123456789").rstrip("n")
+            if ctrl not in controllers:
+                controllers.append(ctrl)
+        for ctrl in controllers:
             res = ctx.cmd(
                 ["nvme", "smart-log", "/dev/%s" % ctrl, "-o", "json"],
                 timeout=30,
                 artifact="nvme-smart-%s.json" % ctrl,
             )
             try:
-                data = json.loads(res.stdout)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            try:
+                data = _smart_log(res)
                 warning = _nvme_int(data, "critical_warning")
                 media_errors = _nvme_int(data, "media_errors")
             except _Unreadable as exc:
