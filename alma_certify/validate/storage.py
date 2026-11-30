@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import tempfile
-from typing import List
+from typing import List, Optional
 
 from .. import hwquery
 from ..registry import REGISTRY, RunContext, Test
@@ -300,6 +300,56 @@ class FioSanity(Test):
         return sum(1 for line in res.stdout.splitlines() if _DMESG_IO_ERR.search(line))
 
 
+# NVMe SMART / Health log, Critical Warning byte (NVMe base spec, Figure
+# "SMART / Health Information Log Page", byte 0).
+_NVME_CRITICAL_WARNING_BITS = (
+    (0x01, "available_spare"),
+    (0x02, "temp_threshold"),
+    (0x04, "reliability_degraded"),
+    (0x08, "read_only"),
+    (0x10, "volatile_backup_failed"),
+    (0x20, "pmr_read_only"),
+)
+
+
+class _Unreadable(ValueError):
+    """No usable smart-log for a controller; the message says why."""
+
+
+def _nvme_int(data: dict, key: str) -> Optional[int]:
+    """A smart-log field as an int, or None when nvme-cli did not print it.
+
+    nvme-cli 2.11 and 2.12 (AlmaLinux 9.6 and 10.0) print critical_warning
+    as an object, {"value": 0, "available_spare": 0, ...}, not an int. A
+    value we cannot read raises: format drift should be a test error, not a
+    disk failure or a silent pass.
+    """
+    if key not in data:
+        return None
+    raw = value = data[key]
+    if isinstance(value, dict) and "value" in value:
+        value = value["value"]
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return int(text, 16) if text.lower().startswith("0x") else int(text)
+        except ValueError:
+            pass
+    raise _Unreadable("%s=%r" % (key, raw))
+
+
+def _critical_warning_text(value: int) -> str:
+    names = [name for bit, name in _NVME_CRITICAL_WARNING_BITS if value & bit]
+    unknown = value & ~sum(bit for bit, _ in _NVME_CRITICAL_WARNING_BITS)
+    if unknown:
+        names.append("reserved bits 0x%02x" % unknown)
+    return "0x%02x (%s)" % (value, ", ".join(names))
+
+
 class NvmeErrorLog(Test):
     id = "validate.storage.nvme-errorlog"
     category = "storage"
@@ -315,6 +365,7 @@ class NvmeErrorLog(Test):
 
     def run(self, ctx: RunContext):
         problems = []
+        unreadable = []
         for disk in hwquery.nvme_devices(ctx.summary):
             ctrl = disk["name"].rstrip("0123456789").rstrip("n")
             res = ctx.cmd(
@@ -326,12 +377,24 @@ class NvmeErrorLog(Test):
                 data = json.loads(res.stdout)
             except (json.JSONDecodeError, ValueError):
                 continue
-            if data.get("critical_warning") not in (0, None):
-                problems.append("%s: critical_warning=%s" % (ctrl, data["critical_warning"]))
-            if data.get("media_errors") not in (0, None):
-                problems.append("%s: media_errors=%s" % (ctrl, data["media_errors"]))
+            try:
+                warning = _nvme_int(data, "critical_warning")
+                media_errors = _nvme_int(data, "media_errors")
+            except _Unreadable as exc:
+                unreadable.append("%s: %s" % (ctrl, exc))
+                continue
+            if warning:
+                problems.append("%s: critical_warning=%s"
+                                % (ctrl, _critical_warning_text(warning)))
+            if media_errors:
+                problems.append("%s: media_errors=%d" % (ctrl, media_errors))
         if problems:
             return self.result(Status.FAIL, reason="; ".join(problems))
+        if unreadable:
+            return self.result(
+                Status.ERROR,
+                reason="NVMe health not checked: %s" % "; ".join(unreadable),
+            )
         return self.result(Status.PASS)
 
 
